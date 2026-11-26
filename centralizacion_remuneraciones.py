@@ -22,6 +22,7 @@ INFO_CODES = {"998", "1001", "1002", "30001", "30002"}
 LIQUIDO_CODE = "30003"
 EMPLOYER_PREFIX = "320"
 TOTAL_PREFIX = "300"
+ASIG_FAMILIAR_PREFIX = "114-06"
 
 FUENTE_COLS = ["GENERAL", "SEP", "PIE", "APORTE FISCAL", "FAEP"]
 FUENTE_TO_PROYECTO = {
@@ -1134,6 +1135,18 @@ def build_workbook(
     total_debe = round(sum(row[3] for row in final_format_rows if isinstance(row[3], (int, float))), 2)
     total_haber = round(sum(row[4] for row in final_format_rows if isinstance(row[4], (int, float))), 2)
 
+    # Asignación familiar (114-06) es un anticipo que reembolsa SUSESO, no gasto: se rebaja del devengo del líquido
+    asig_familiar = round(sum(
+        row[3] for row in final_format_rows
+        if str(row[1]).startswith(ASIG_FAMILIAR_PREFIX) and isinstance(row[3], (int, float))
+    ), 2)
+    if asig_familiar:
+        for row in final_format_rows:
+            if len(row) > 5 and "liquido" in normalized_key(row[2]):
+                row[5] = round(row[5] - asig_familiar, 2)
+                break
+    total_devengo = round(sum(row[5] for row in final_format_rows if len(row) > 5), 2)
+
     rut_totals: Dict[Tuple[str, str], float] = defaultdict(float)
     for row in final_format_rows:
         if len(row) > 5:
@@ -1143,7 +1156,7 @@ def build_workbook(
         key=lambda x: -x[2],
     )
 
-    final_format_rows.append(["", "", "TOTALES:", total_debe, total_haber, total_haber])
+    final_format_rows.append(["", "", "TOTALES:", total_debe, total_haber, total_devengo])
     for (process_name, fuente, section, cuenta, concept), amount in sorted(funding_grouped.items()):
         funding_rows.append([process_name, fuente, section_label(section), cuenta, concept, round(amount, 2)])
 
