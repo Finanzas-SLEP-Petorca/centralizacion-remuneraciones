@@ -257,6 +257,93 @@ def aggregate_asiento_reference(path: str, process_name_override: str = ""):
     return {"process": process, "asiento_haberes": totals["Haberes"], "asiento_descuentos": totals["Descuentos"]}
 
 
+def aggregate_asiento_detail(path: str, process_name_override: str = "") -> dict:
+    """
+    Lee el detalle completo de la hoja Descuentos del AsientoRemuneraciones.
+    Extrae: Cta.Presupuestaria, Concepto, Haber, Monto_Devengo, RUT, Institución.
+    Usado para construir la hoja Principales (principales SIGFE = cuentas por pagar).
+    """
+    process = process_name_override or process_name_from_file(path)
+    book = safe_open_workbook(path)
+    rows: List[dict] = []
+
+    # Buscar hoja de Descuentos
+    desc_sheet = None
+    for name in book.sheet_names():
+        if "descuento" in normalized_key(name):
+            desc_sheet = book.sheet_by_name(name)
+            break
+    if desc_sheet is None:
+        return {"process": process, "detail": []}
+
+    # Encontrar fila de encabezados: busca "Rut" o "Institución"
+    header_row_idx = None
+    headers: List[str] = []
+    for r in range(min(20, desc_sheet.nrows)):
+        vals = [normalize_text(desc_sheet.cell_value(r, c)) for c in range(desc_sheet.ncols)]
+        keys = [normalized_key(v) for v in vals]
+        if "rut" in keys or "institucion" in keys:
+            header_row_idx = r
+            headers = vals
+            break
+    if header_row_idx is None:
+        return {"process": process, "detail": []}
+
+    col_map = {normalized_key(h): i for i, h in enumerate(headers) if h}
+
+    def _idx(*names: str) -> int | None:
+        for n in names:
+            if normalized_key(n) in col_map:
+                return col_map[normalized_key(n)]
+        return None
+
+    idx_cta      = _idx("Cta. Presupuestaria", "Cuenta Presupuestaria", "Cuenta") or 0
+    idx_concepto = _idx("Concepto", "Descripcion", "Descripción")
+    idx_haber    = _idx("Haber")
+    idx_devengo  = _idx("Monto Devengo", "Devengo")
+    idx_rut      = _idx("Rut", "RUT")
+    idx_inst     = _idx("Institución", "Institucion", "Institución")
+
+    for r in range(header_row_idx + 1, desc_sheet.nrows):
+        def cell(idx):
+            if idx is None or idx >= desc_sheet.ncols:
+                return None
+            return desc_sheet.cell_value(r, idx)
+
+        concepto = normalize_text(cell(idx_concepto) or "")
+        if not concepto or "TOTAL" in concepto.upper():
+            continue
+
+        haber_raw = cell(idx_haber)
+        haber = float(haber_raw) if isinstance(haber_raw, (int, float)) and haber_raw else 0.0
+        if haber == 0:
+            continue
+
+        devengo_raw = cell(idx_devengo)
+        devengo = float(devengo_raw) if isinstance(devengo_raw, (int, float)) else haber
+
+        rut_raw = cell(idx_rut)
+        rut = normalize_text(rut_raw) if rut_raw is not None else ""
+
+        inst_raw = cell(idx_inst)
+        institucion = normalize_text(inst_raw) if inst_raw is not None else ""
+
+        cta_raw = cell(idx_cta)
+        cuenta = normalize_text(cta_raw) if cta_raw is not None else ""
+
+        rows.append({
+            "proceso": process,
+            "cuenta": cuenta,
+            "concepto": concepto,
+            "haber": round(haber, 2),
+            "monto_devengo": round(devengo, 2),
+            "rut": rut,
+            "institucion": institucion,
+        })
+
+    return {"process": process, "detail": rows}
+
+
 def aggregate_central(path: str, process_name_override: str = ""):
     process = process_name_override or process_name_from_file(path)
     sheet = open_sheet(path, sheet_index=0)
@@ -869,6 +956,7 @@ def build_workbook(
     asiento_data: Dict[str, dict] | None = None,
     title_text: str = "CENTRALIZACION REMUNERACIONES",
     fuente_corregida_rows: List[List[object]] | None = None,
+    principales_data: Dict[str, dict] | None = None,
 ):
     wb = Workbook()
     wb.remove(wb.active)
@@ -1178,6 +1266,47 @@ def build_workbook(
         ],
         pendientes,
     )
+    # Hoja Principales: detalle RUT/Institución del AsientoRemuneraciones para SIGFE
+    if principales_data:
+        all_principal_rows: List[List[object]] = []
+        for pdata in sorted(principales_data.values(), key=lambda x: x["process"]):
+            for d in pdata.get("detail", []):
+                all_principal_rows.append([
+                    d["proceso"],
+                    d["cuenta"],
+                    d["concepto"],
+                    d["haber"],
+                    d["monto_devengo"],
+                    d["rut"],
+                    d["institucion"],
+                ])
+        if all_principal_rows:
+            append_sheet(
+                wb,
+                "Principales",
+                ["Proceso", "Cta. Presupuestaria", "Concepto", "Haber", "Monto Devengo", "RUT", "Institución"],
+                all_principal_rows,
+            )
+
+            # Hoja ResumenPorRUT: agrupa por RUT+Institución (tabla dinámica manual)
+            rut_totals: Dict[Tuple[str, str], float] = defaultdict(float)
+            rut_inst_map: Dict[str, str] = {}
+            for d_row in all_principal_rows:
+                rut, inst, devengo = str(d_row[5]), str(d_row[6]), d_row[4]
+                if rut:
+                    rut_totals[(rut, inst)] += float(devengo)
+                    rut_inst_map[rut] = inst
+            rut_summary = sorted(
+                [[rut, inst, round(total, 2)] for (rut, inst), total in rut_totals.items()],
+                key=lambda x: -x[2],
+            )
+            append_sheet(
+                wb,
+                "ResumenPorRUT",
+                ["RUT", "Institución", "Monto Devengo"],
+                rut_summary,
+            )
+
     formato = wb.create_sheet(title="CentralizacionFinal", index=1)
     formato["A1"] = ""
     formato["B1"] = ""
@@ -1246,6 +1375,10 @@ def run_pipeline(
         item["process"]: item
         for item in (aggregate_asiento_reference(p, pnm.get(p, "")) for p in (asiento_files or []))
     }
+    principales_data = {
+        item["process"]: item
+        for item in (aggregate_asiento_detail(p, pnm.get(p, "")) for p in (asiento_files or []))
+    }
     budget_map = parse_existing_budget_map(central_files or [])
     pdf_budget_map = extract_pdf_budget_map(cuentas_pdf)
 
@@ -1300,6 +1433,7 @@ def run_pipeline(
         asiento_data=asiento_data,
         title_text=title_text,
         fuente_corregida_rows=fuente_corregida_rows,
+        principales_data=principales_data if asiento_files else None,
     )
 
     return Path(salida).resolve(), mapping_path.resolve(), mapping_excel_path.resolve(), new_count, pending_count, dic_new_count
